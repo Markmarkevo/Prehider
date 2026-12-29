@@ -2,7 +2,7 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-![Version 2.5.0](https://img.shields.io/badge/Version-2.5.0-6554e8)
+![Version 3.0](https://img.shields.io/badge/Version-3.0-000080)
 ![Chrome and Edge](https://img.shields.io/badge/Browser-Chrome%20%26%20Edge-2563eb)
 ![Manifest V3](https://img.shields.io/badge/Extension-Manifest%20V3-16836a)
 
@@ -16,7 +16,7 @@ Save different settings as named presets, switch between them from the toolbar, 
 
 | Item | Details |
 | --- | --- |
-| Current version | 2.5.0 |
+| Current version | 3.0 |
 | Browsers | Chrome 111+ and Chromium-based Microsoft Edge |
 | Installation | Load the unpacked extension. The download contains all required files. |
 | Where to start | Open Prehider from the toolbar for the current preset and site controls. Choose **Open settings** for detailed controls. |
@@ -48,7 +48,7 @@ To save a configuration for later, open **Device → Custom presets**, enter a n
 
 ## Choose a fixed location
 
-1. Open **Language & time → Fixed location**.
+1. Open **Location**.
 2. Click the offline map, pick a city, or enter latitude and longitude. Choose **Online street map** to zoom in on roads and intersections.
 3. Set the accuracy in meters and click **Save location**. The fixed location can also be included in a saved preset.
 

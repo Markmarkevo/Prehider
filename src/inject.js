@@ -20,6 +20,9 @@
   // ---------------------------------------------------------------- helpers
   const nativeToString = Function.prototype.toString;
   const fakeSource = new WeakMap();
+  if (Array.isArray(WORKER_CFG.masks)) {
+    for (const [fn, src] of WORKER_CFG.masks) fakeSource.set(fn, src);
+  }
 
   const mask = (fake, orig) => {
     try {
@@ -641,84 +644,6 @@
   };
   if (!IS_WORKER) applyTouch();
 
-  // ================================================================ GEOLOCATION
-  if (!IS_WORKER) safe(() => {
-    if (!window.Geolocation) return;
-    const geo = Geolocation.prototype;
-    const enabled = () => active('geolocation');
-    const managedWatches = new Map();
-    let requestId = 0;
-
-    function requestFixedPosition() {
-      const id = ++requestId;
-      return new Promise((resolve) => {
-        const timer = setTimeout(() => finish(null), 2500);
-        function finish(position) {
-          clearTimeout(timer);
-          document.removeEventListener('__ph_geo_value__', receive);
-          resolve(position);
-        }
-        function receive(event) {
-          try {
-            const reply = JSON.parse(event.detail);
-            if (reply.id === id) finish(reply.position);
-          } catch (e) { /* Ignore unrelated or malformed events. */ }
-        }
-        document.addEventListener('__ph_geo_value__', receive);
-        document.dispatchEvent(new CustomEvent('__ph_geo_req__', { detail: id }));
-      });
-    }
-
-    function fixedResult({ latitude, longitude, accuracy }, timestamp) {
-      const values = { latitude, longitude, accuracy, altitude: null, altitudeAccuracy: null, heading: null, speed: null };
-      const coords = { ...values, toJSON: () => ({ ...values }) };
-      return { coords, timestamp, toJSON: () => ({ coords: coords.toJSON(), timestamp }) };
-    }
-
-    for (const name of ['getCurrentPosition', 'watchPosition']) {
-      defMethod(geo, name, function (native, args) {
-        if (!enabled() || typeof args[0] !== 'function') return native.apply(this, args);
-        const [success, error] = args;
-        const isWatch = name === 'watchPosition';
-        const token = {};
-        let watchId;
-        args[0] = (position) => {
-          if (isWatch && managedWatches.get(watchId) !== token) return;
-          if (!enabled()) {
-            success(position);
-            return;
-          }
-          requestFixedPosition().then((fixed) => {
-            if (isWatch && managedWatches.get(watchId) !== token) return;
-            if (!enabled()) success(position);
-            else if (fixed) success(fixedResult(fixed, position.timestamp));
-            else if (typeof error === 'function') {
-              error({ code: 2, message: 'Fixed location is unavailable.', PERMISSION_DENIED: 1, POSITION_UNAVAILABLE: 2, TIMEOUT: 3 });
-            }
-          }).catch((callbackError) => { setTimeout(() => { throw callbackError; }, 0); });
-        };
-        if (isWatch && (error == null || typeof error === 'function')) {
-          args[1] = (reason) => {
-            if (reason.code === 1) managedWatches.delete(watchId);
-            if (error) error(reason);
-          };
-        }
-        watchId = native.apply(this, args);
-        if (isWatch && watchId > 0) managedWatches.set(watchId, token);
-        return watchId;
-      });
-    }
-
-    defMethod(geo, 'clearWatch', function (native, args) {
-      if (!managedWatches.size || !args.length) return native.apply(this, args);
-      // Use the same signed integer conversion for both the browser and the pending result.
-      const id = args[0] | 0;
-      const result = native.call(this, id);
-      managedWatches.delete(id);
-      return result;
-    });
-  });
-
   // ================================================================ CANVAS NOISE
   const MAX_CANVAS_BYTES = 1 << 21;
   const noisify = (imageData) => {
@@ -1141,6 +1066,409 @@
   };
   }
 
+  // Install the Geolocation hook synchronously at document_start (before any page script
+  // can call or cache navigator.geolocation methods). Pending calls wait for the first
+  // config from bridge.js; if Prehider is disabled on this page, original descriptors are restored.
+  function installGeolocationHook() {
+    'use strict';
+    if (typeof window === 'undefined' || typeof document === 'undefined' || !window.Geolocation) {
+      return { masks: [], setConfig() {} };
+    }
+    const OrigCustomEvent = window.CustomEvent;
+    const origDispatch = EventTarget.prototype.dispatchEvent;
+    const origAddListener = EventTarget.prototype.addEventListener;
+    const origRemoveListener = EventTarget.prototype.removeEventListener;
+    const origParse = JSON.parse;
+    const origStringify = JSON.stringify;
+    const origSetTimeout = window.setTimeout.bind(window);
+    const origClearTimeout = window.clearTimeout.bind(window);
+    const origDateNow = Date.now;
+    const origToString = Function.prototype.toString;
+
+    const masks = [];
+    const restores = [];
+    const patches = [];
+    const geo = Geolocation.prototype;
+    const origGetCurrentPosition = geo.getCurrentPosition;
+    const origClearWatch = geo.clearWatch;
+
+    const named = (fn, name, length) => {
+      try {
+        Object.defineProperty(fn, 'name', { value: name, configurable: true });
+        if (typeof length === 'number') Object.defineProperty(fn, 'length', { value: length, configurable: true });
+      } catch (e) { /* ignore */ }
+      return fn;
+    };
+
+    const patchGetter = (obj, prop, getter) => {
+      const d = Object.getOwnPropertyDescriptor(obj, prop);
+      if (!d || !d.get) return;
+      const orig = d.get;
+      const fake = named(function () { return getter(orig, this); }, 'get ' + prop, 0);
+      const patched = { get: fake, set: d.set, enumerable: d.enumerable, configurable: true };
+      masks.push([fake, origToString.call(orig)]);
+      restores.push([obj, prop, d]);
+      patches.push([obj, prop, patched]);
+      Object.defineProperty(obj, prop, patched);
+    };
+
+    const patchMethod = (obj, prop, wrapper) => {
+      const d = Object.getOwnPropertyDescriptor(obj, prop);
+      if (!d || typeof d.value !== 'function') return;
+      const orig = d.value;
+      const fake = named(function (...args) { return wrapper.call(this, orig, args); }, prop, orig.length);
+      const patched = { value: fake, writable: d.writable, enumerable: d.enumerable, configurable: true };
+      masks.push([fake, origToString.call(orig)]);
+      restores.push([obj, prop, d]);
+      patches.push([obj, prop, patched]);
+      Object.defineProperty(obj, prop, patched);
+    };
+
+    let cfg = null;
+    let ready = false;
+    let restored = false;
+    let resolveReady;
+    const waitReady = new Promise((resolve) => { resolveReady = resolve; });
+    const readyTimer = origSetTimeout(() => {
+      if (!ready) {
+        ready = true;
+        resolveReady();
+      }
+    }, 2000);
+
+    const isGeoActive = () => !!(cfg && cfg.enabled && cfg.geolocation && cfg.geolocation.enabled);
+    const geoMode = () => (cfg && cfg.geolocation && cfg.geolocation.mode === 'noise' ? 'noise' : 'fixed');
+
+    const coordsData = new WeakMap();
+    const posData = new WeakMap();
+    const COORDS_PROPS = ['latitude', 'longitude', 'altitude', 'accuracy', 'altitudeAccuracy', 'heading', 'speed'];
+    const hasNativePos = typeof window.GeolocationPosition === 'function' && typeof window.GeolocationCoordinates === 'function';
+
+    try {
+      if (hasNativePos) {
+        const CP = GeolocationCoordinates.prototype;
+        const PP = GeolocationPosition.prototype;
+        for (const prop of COORDS_PROPS) {
+          patchGetter(CP, prop, (o, self) => {
+            const d = coordsData.get(self);
+            return d ? d[prop] : o.call(self);
+          });
+        }
+        patchMethod(CP, 'toJSON', function (o, args) {
+          const d = coordsData.get(this);
+          return d ? { ...d } : o.apply(this, args);
+        });
+        patchGetter(PP, 'coords', (o, self) => {
+          const d = posData.get(self);
+          return d ? d.coords : o.call(self);
+        });
+        patchGetter(PP, 'timestamp', (o, self) => {
+          const d = posData.get(self);
+          return d ? d.timestamp : o.call(self);
+        });
+        patchMethod(PP, 'toJSON', function (o, args) {
+          const d = posData.get(this);
+          return d ? { coords: { ...coordsData.get(d.coords) }, timestamp: d.timestamp } : o.apply(this, args);
+        });
+      }
+    } catch (e) { /* ignore */ }
+
+    const managedWatches = new Map();
+    let requestId = 0;
+    let nextWatchId = 1000000;
+
+    function requestGeo(payload, timeoutMs = 2500) {
+      const id = ++requestId;
+      return new Promise((resolve) => {
+        const timer = origSetTimeout(() => finish({ state: 'prompt', mode: geoMode(), position: null }), timeoutMs);
+        function finish(result) {
+          origClearTimeout(timer);
+          origRemoveListener.call(document, '__ph_geo_value__', receive);
+          resolve(result);
+        }
+        function receive(event) {
+          try {
+            const reply = origParse(event.detail);
+            if (reply && reply.id === id) {
+              finish({
+                state: reply.state || (reply.position ? 'granted' : 'prompt'),
+                mode: reply.mode || geoMode(),
+                position: reply.position || null
+              });
+            }
+          } catch (e) { /* Ignore unrelated or malformed events. */ }
+        }
+        origAddListener.call(document, '__ph_geo_value__', receive);
+        origDispatch.call(document, new OrigCustomEvent('__ph_geo_req__', {
+          detail: origStringify(Object.assign({ id }, payload))
+        }));
+      });
+    }
+
+    function buildPosition({ latitude, longitude, accuracy }, timestamp) {
+      const values = { latitude, longitude, accuracy, altitude: null, altitudeAccuracy: null, heading: null, speed: null };
+      if (hasNativePos) {
+        const coords = Object.create(GeolocationCoordinates.prototype);
+        coordsData.set(coords, values);
+        const pos = Object.create(GeolocationPosition.prototype);
+        posData.set(pos, { coords, timestamp });
+        return pos;
+      }
+      const coords = { ...values, toJSON: () => ({ ...values }) };
+      return { coords, timestamp, toJSON: () => ({ coords: coords.toJSON(), timestamp }) };
+    }
+
+    const unavailableError = () => ({
+      code: 2, message: 'Location is unavailable.',
+      PERMISSION_DENIED: 1, POSITION_UNAVAILABLE: 2, TIMEOUT: 3
+    });
+
+    const invoke = (fn, arg) => {
+      try {
+        fn(arg);
+      } catch (callbackError) {
+        origSetTimeout(() => { throw callbackError; }, 0);
+      }
+    };
+
+    const validGeoArgs = (self, args) =>
+      self instanceof Geolocation &&
+      typeof args[0] === 'function' &&
+      (args[1] == null || typeof args[1] === 'function') &&
+      (args[2] == null || typeof args[2] === 'object');
+
+    for (const name of ['getCurrentPosition', 'watchPosition']) {
+      patchMethod(geo, name, function (native, args) {
+        if (!validGeoArgs(this, args)) return native.apply(this, args);
+        if (ready && !isGeoActive()) return native.apply(this, args);
+
+        const self = this;
+        const origArgs = args.slice();
+        const [success, error, options] = origArgs;
+        const isWatch = name === 'watchPosition';
+        const watchId = isWatch ? ++nextWatchId : 0;
+        const watch = isWatch ? { active: true, nativeId: null } : null;
+        if (isWatch) managedWatches.set(watchId, watch);
+
+        const stillActive = () => !isWatch || watch.active;
+        const stopNativeWatch = () => {
+          if (watch && watch.nativeId != null) {
+            try { origClearWatch.call(self, watch.nativeId); } catch (e) { /* ignore */ }
+            watch.nativeId = null;
+          }
+        };
+
+        const runNoiseMode = () => {
+          if (!stillActive()) return;
+          const wrappedSuccess = (realPos) => {
+            if (!stillActive()) return;
+            if (!isGeoActive()) {
+              invoke(success, realPos);
+              return;
+            }
+            const c = realPos && realPos.coords;
+            requestGeo({
+              kind: 'noise',
+              latitude: c ? c.latitude : NaN,
+              longitude: c ? c.longitude : NaN,
+              accuracy: c ? c.accuracy : 0,
+              fromNative: true
+            }).then(({ position: noisy }) => {
+              if (!stillActive()) return;
+              if (!isGeoActive()) invoke(success, realPos);
+              else if (noisy) invoke(success, buildPosition(noisy, realPos.timestamp || origDateNow()));
+              else if (typeof error === 'function') invoke(error, unavailableError());
+            });
+          };
+          const wrappedError = (reason) => {
+            if (!stillActive()) return;
+            if (watch && reason && reason.code === 1) {
+              watch.active = false;
+              managedWatches.delete(watchId);
+            }
+            if (typeof error === 'function') invoke(error, reason);
+          };
+          const nativeArgs = options !== undefined ? [wrappedSuccess, wrappedError, options] : [wrappedSuccess, wrappedError];
+          const nativeId = native.apply(self, nativeArgs);
+          if (watch && nativeId > 0) {
+            if (watch.active) watch.nativeId = nativeId;
+            else {
+              try { origClearWatch.call(self, nativeId); } catch (e) { /* ignore */ }
+            }
+          }
+        };
+
+        const runFixedPrompt = () => {
+          if (!stillActive()) return;
+          let settled = false;
+          let nativeSettled = false;
+          const finishNativeWatch = () => {
+            nativeSettled = true;
+            stopNativeWatch();
+          };
+          const deliverFixed = (fixed, ts) => {
+            if (settled || !stillActive()) return;
+            settled = true;
+            finishNativeWatch();
+            invoke(success, buildPosition(fixed, ts));
+          };
+
+          // Deliver immediately the instant the user clicks Allow in Chrome's permission prompt,
+          // without waiting for (or failing on) the OS location service.
+          requestGeo({ kind: 'wait_grant' }, 60000).then(({ state, position: fixed }) => {
+            if (settled || !stillActive() || !isGeoActive()) return;
+            if (state === 'granted' && fixed) deliverFixed(fixed, origDateNow());
+          });
+
+          const wrappedSuccess = (position) => {
+            if (settled || !stillActive()) return;
+            finishNativeWatch();
+            if (!isGeoActive()) {
+              settled = true;
+              invoke(success, position);
+              return;
+            }
+            requestGeo({ kind: 'query' }).then(({ position: fixed }) => {
+              if (settled || !stillActive()) return;
+              if (!isGeoActive()) {
+                settled = true;
+                invoke(success, position);
+              } else if (fixed) {
+                deliverFixed(fixed, position.timestamp || origDateNow());
+              } else if (typeof error === 'function') {
+                settled = true;
+                invoke(error, unavailableError());
+              }
+            });
+          };
+          const wrappedError = (reason) => {
+            if (settled || !stillActive()) return;
+            if (reason && reason.code === 1) {
+              settled = true;
+              if (watch) {
+                watch.active = false;
+                managedWatches.delete(watchId);
+              }
+              if (typeof error === 'function') invoke(error, reason);
+              return;
+            }
+            requestGeo({ kind: 'query' }).then(({ state, position: fixed }) => {
+              if (settled || !stillActive()) return;
+              if (isGeoActive() && state === 'granted' && fixed) {
+                deliverFixed(fixed, origDateNow());
+              } else if (typeof error === 'function') {
+                settled = true;
+                invoke(error, reason);
+              }
+            });
+          };
+          const nativeArgs = options !== undefined ? [wrappedSuccess, wrappedError, options] : [wrappedSuccess, wrappedError];
+          const nativeId = native.apply(self, nativeArgs);
+          if (watch && nativeId > 0) {
+            if (watch.active && !nativeSettled) watch.nativeId = nativeId;
+            else {
+              try { origClearWatch.call(self, nativeId); } catch (e) { /* ignore */ }
+            }
+          }
+        };
+
+        const dispatchCall = () => {
+          if (!stillActive()) return;
+          if (!isGeoActive()) {
+            const nativeId = native.apply(self, origArgs);
+            if (watch && watch.active && nativeId > 0) watch.nativeId = nativeId;
+            return;
+          }
+          if (geoMode() === 'noise') {
+            runNoiseMode();
+            return;
+          }
+          requestGeo({ kind: 'query' }).then(({ state, mode, position: fixed }) => {
+            if (!stillActive()) return;
+            if (!isGeoActive() || state === 'disabled') {
+              const nativeId = native.apply(self, origArgs);
+              if (watch && watch.active && nativeId > 0) watch.nativeId = nativeId;
+              return;
+            }
+            if (mode === 'noise') {
+              runNoiseMode();
+              return;
+            }
+            if (state === 'granted' && fixed) {
+              invoke(success, buildPosition(fixed, origDateNow()));
+              return;
+            }
+            if (state === 'denied') {
+              if (watch) {
+                watch.active = false;
+                managedWatches.delete(watchId);
+              }
+              const deniedErr = (reason) => { if (typeof error === 'function') invoke(error, reason); };
+              if (options !== undefined) origGetCurrentPosition.call(self, () => {}, deniedErr, options);
+              else origGetCurrentPosition.call(self, () => {}, deniedErr);
+              return;
+            }
+            runFixedPrompt();
+          });
+        };
+
+        if (ready) dispatchCall();
+        else waitReady.then(dispatchCall);
+
+        return isWatch ? watchId : undefined;
+      });
+    }
+
+    patchMethod(geo, 'clearWatch', function (native, args) {
+      if (!managedWatches.size || !args.length) return native.apply(this, args);
+      const id = args[0] | 0;
+      const watch = managedWatches.get(id);
+      if (watch) {
+        watch.active = false;
+        managedWatches.delete(id);
+        if (watch.nativeId != null) {
+          const nativeId = watch.nativeId;
+          watch.nativeId = null;
+          return native.call(this, nativeId);
+        }
+        return undefined;
+      }
+      return native.call(this, id);
+    });
+
+    function restore() {
+      if (restored) return;
+      restored = true;
+      for (const [obj, prop, desc] of restores) {
+        try { Object.defineProperty(obj, prop, desc); } catch (e) { /* ignore */ }
+      }
+    }
+
+    function reapply() {
+      if (!restored) return;
+      restored = false;
+      for (const [obj, prop, desc] of patches) {
+        try { Object.defineProperty(obj, prop, desc); } catch (e) { /* ignore */ }
+      }
+    }
+
+    return {
+      masks,
+      setConfig(nextCfg, initialized) {
+        cfg = nextCfg;
+        if (!ready) {
+          ready = true;
+          origClearTimeout(readyTimer);
+          if (!cfg.enabled && !initialized) restore();
+          resolveReady();
+        } else if (restored && cfg.enabled) {
+          reapply();
+        }
+      }
+    };
+  }
+
+  const geoHook = installGeolocationHook();
   let updateConfig;
   document.addEventListener('__ph_cfg__', (event) => {
     let cfg;
@@ -1151,7 +1479,8 @@
     }
     if (!cfg || typeof cfg.enabled !== 'boolean') return;
     if (updateConfig) updateConfig(cfg);
-    else if (cfg.enabled) updateConfig = prehiderMain({ cfg });
+    else if (cfg.enabled) updateConfig = prehiderMain({ cfg, masks: geoHook.masks });
+    geoHook.setConfig(cfg, Boolean(updateConfig));
   }, true);
   document.dispatchEvent(new Event('__ph_req__'));
 })();

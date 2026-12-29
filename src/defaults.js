@@ -418,7 +418,7 @@
     perSiteSeed: false, // derive a different noise seed for every top-level site
     language: { enabled: true, languages: ['en-US', 'en'] },
     timezone: { enabled: true, value: 'America/New_York' },
-    geolocation: { enabled: false, latitude: '', longitude: '', accuracy: 1000 },
+    geolocation: { enabled: false, mode: 'fixed', latitude: '', longitude: '', accuracy: 25, noiseRadius: 500 },
     fonts: { enabled: true, allowed: FONT_PRESETS.win.slice() },
     screen: Object.assign({ enabled: false }, PROFILES.win.screen),
     hardware: Object.assign({ enabled: false }, PROFILES.win.hardware),
@@ -473,6 +473,83 @@
       Number.isFinite(accuracy) && accuracy >= 1 ? { latitude, longitude, accuracy } : null;
   }
 
+  // Planar Laplace geo-indistinguishability mechanism (adapted from Location Guard, MIT License).
+  const EARTH_RADIUS = 6378137;
+  const DEG_TO_RAD = Math.PI / 180;
+
+  function lambertWMinus1(x) {
+    const minX = -1 / Math.E;
+    if (x <= minX || x >= 0) return -1;
+    let w;
+    if (x < -0.33) {
+      w = -1 - Math.sqrt(Math.max(0, 2 * (Math.E * x + 1)));
+    } else {
+      const l1 = Math.log(-x);
+      const l2 = Math.log(-l1);
+      w = l1 - l2 + l2 / l1;
+    }
+    if (w >= -1) w = -1 - 1e-9;
+    for (let i = 0; i < 8; i++) {
+      const ew = Math.exp(w);
+      const f = w * ew - x;
+      if (Math.abs(f) < 1e-13) break;
+      const wp1 = w + 1;
+      const denom = ew * wp1 - (w + 2) * f / (2 * wp1);
+      if (!Number.isFinite(denom) || denom === 0) break;
+      w -= f / denom;
+      if (w >= -1) {
+        w = -1 - 1e-9;
+        break;
+      }
+    }
+    return w;
+  }
+
+  function cryptoRandom() {
+    try {
+      const buf = new Uint32Array(2);
+      g.crypto.getRandomValues(buf);
+      const u = ((buf[0] >>> 5) * 67108864 + (buf[1] >>> 6)) / 9007199254740992;
+      return u > 0 && u < 1 ? u : 0.5;
+    } catch (e) {
+      const u = Math.random();
+      return u > 0 && u < 1 ? u : 0.5;
+    }
+  }
+
+  function distanceMeters(lat1, lon1, lat2, lon2) {
+    const dLat = (lat2 - lat1) * DEG_TO_RAD;
+    const dLon = (lon2 - lon1) * DEG_TO_RAD;
+    const a = Math.sin(dLat / 2) ** 2 +
+      Math.cos(lat1 * DEG_TO_RAD) * Math.cos(lat2 * DEG_TO_RAD) * Math.sin(dLon / 2) ** 2;
+    return 2 * EARTH_RADIUS * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)));
+  }
+
+  function addLocationNoise(latitude, longitude, radius, rng) {
+    const rMeters = Math.max(10, Number(radius) || 500);
+    const rand = typeof rng === 'function' ? rng : cryptoRandom;
+    const p = Math.min(1 - 1e-12, Math.max(1e-12, rand()));
+    const epsilon = 2 / rMeters;
+    const distance = -(lambertWMinus1((p - 1) / Math.E) + 1) / epsilon;
+    const theta = rand() * 2 * Math.PI;
+    const ang = distance / EARTH_RADIUS;
+    const lat1 = latitude * DEG_TO_RAD;
+    const lon1 = longitude * DEG_TO_RAD;
+    const sinLat2 = Math.sin(lat1) * Math.cos(ang) + Math.cos(lat1) * Math.sin(ang) * Math.cos(theta);
+    const lat2 = Math.asin(Math.max(-1, Math.min(1, sinLat2)));
+    const lon2 = lon1 + Math.atan2(
+      Math.sin(theta) * Math.sin(ang) * Math.cos(lat1),
+      Math.cos(ang) - Math.sin(lat1) * Math.sin(lat2)
+    );
+    let degLon = ((lon2 / DEG_TO_RAD + 540) % 360) - 180;
+    if (degLon === -180 && lon2 > 0) degLon = 180;
+    return {
+      latitude: Math.max(-90, Math.min(90, lat2 / DEG_TO_RAD)),
+      longitude: degLon,
+      accuracy: Math.round(rMeters)
+    };
+  }
+
   // Merge saved settings over defaults, keeping only known keys with matching types.
   function merge(saved) {
     const out = clone(DEFAULTS);
@@ -492,7 +569,9 @@
       }
     }
     out.excludedHosts = [...new Set(out.excludedHosts.map(normalizeExcludedHost).filter(Boolean))];
-    if (!fixedPosition(out.geolocation)) out.geolocation.enabled = false;
+    if (out.geolocation.mode !== 'fixed' && out.geolocation.mode !== 'noise') out.geolocation.mode = 'fixed';
+    if (!Number.isFinite(out.geolocation.noiseRadius) || out.geolocation.noiseRadius < 10) out.geolocation.noiseRadius = 500;
+    if (out.geolocation.mode === 'fixed' && !fixedPosition(out.geolocation)) out.geolocation.enabled = false;
     // Keep the spoofed Chrome version equal to the real engine version: a mismatch is detectable.
     out.ua.userAgent = String(out.ua.userAgent).replace(/Chrome\/\d+\.0\.0\.0/, 'Chrome/' + CHROME_MAJOR + '.0.0.0');
     // Settings saved by older versions have no device / GPU metadata: derive it.
@@ -529,6 +608,7 @@
   g.PH = {
     DEFAULTS, FONT_PRESETS, FONT_CATALOG, LANG_ORDER, DEVICES, PROFILES, GPUS, GMAIL_HOST,
     fontLang, guessGpu, gpuFromText, uaBrands, inferDevice, normalizeExcludedHost, isExcludedHost,
-    effectiveExcludedHosts, alignPlatform, merge, clone, capturePreset, readPresets, fixedPosition
+    effectiveExcludedHosts, alignPlatform, merge, clone, capturePreset, readPresets, fixedPosition,
+    distanceMeters, addLocationNoise
   };
 })(typeof self !== 'undefined' ? self : this);

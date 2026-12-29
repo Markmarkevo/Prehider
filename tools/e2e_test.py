@@ -30,6 +30,7 @@ CONFIG_JS = """
 const cfg = PH.merge({
   language: { enabled: true, languages: ['zh-CN', 'zh'] },
   timezone: { enabled: true, value: 'Asia/Tokyo' },
+  geolocation: { enabled: true, latitude: '35.6762', longitude: '139.6503', accuracy: 25 },
   fonts: { enabled: true, allowed: ['Arial'] },
   screen: { enabled: true, width: 1366, height: 768, colorDepth: 24 },
   hardware: { enabled: true, cores: 4, memory: 4, touch: 5 },
@@ -38,6 +39,14 @@ const cfg = PH.merge({
     architecture: '', bitness: '', model: 'Pixel 7', mobile: true },
   webgl: { enabled: true, vendor: 'V', renderer: 'R', gpuVendor: 'nvidia', gpuArch: 'ada-lovelace' },
   speech: { enabled: true, mode: 'fake' }
+});
+document.addEventListener('__ph_geo_req__', (event) => {
+  if (!cfg.enabled) return;
+  const req = typeof event.detail === 'string' ? JSON.parse(event.detail) : { id: event.detail, kind: 'query' };
+  const fixed = PH.fixedPosition(cfg.geolocation);
+  document.dispatchEvent(new CustomEvent('__ph_geo_value__', {
+    detail: JSON.stringify({ id: req.id, state: 'granted', mode: 'fixed', position: fixed })
+  }));
 });
 """
 
@@ -272,7 +281,36 @@ function run() {
     URL.createObjectURL = originalCreate;
     URL.revokeObjectURL = originalRevoke;
   })();
-  Promise.all([stepUad, stepGpu, stepOc, stepWorkers]).then(done, done);
+  const stepGeo = location.search.includes('control=1') || location.search.includes('disabled=1')
+    ? Promise.resolve()
+    : new Promise((resolve) => {
+      const doneGeo = (val) => { r.geo = val; resolve(); };
+      const timer = setTimeout(() => doneGeo('timeout'), 3000);
+      navigator.geolocation.getCurrentPosition((pos) => {
+        const clearedFired = { count: 0 };
+        const clearedId = navigator.geolocation.watchPosition(() => { clearedFired.count++; });
+        navigator.geolocation.clearWatch(clearedId);
+        const watchId = navigator.geolocation.watchPosition((wpos) => {
+          navigator.geolocation.clearWatch(watchId);
+          clearTimeout(timer);
+          doneGeo({
+            lat: pos.coords.latitude,
+            lng: pos.coords.longitude,
+            acc: pos.coords.accuracy,
+            isPos: pos instanceof GeolocationPosition,
+            isCoords: pos.coords instanceof GeolocationCoordinates,
+            ownKeys: Object.keys(pos).length + Object.keys(pos.coords).length,
+            jsonLat: JSON.parse(JSON.stringify(pos)).coords.latitude,
+            watchIdPos: watchId > 0,
+            watchLat: wpos.coords.latitude,
+            clearedFired: clearedFired.count,
+            geoToString: Function.prototype.toString.call(navigator.geolocation.getCurrentPosition),
+            earlyGeoLat: window.__earlyGeoLat || null
+          });
+        }, (e) => { clearTimeout(timer); doneGeo('watch-err ' + e.code); });
+      }, (e) => { clearTimeout(timer); doneGeo('err ' + e.code); }, { enableHighAccuracy: true, timeout: 1000 });
+    });
+  Promise.all([stepUad, stepGpu, stepOc, stepWorkers, stepGeo]).then(done, done);
 }
 setTimeout(run, 300);
 window.addEventListener('error', (e) => { document.title = 'ERR ' + e.message; });
@@ -314,7 +352,7 @@ window.chrome = {
   },
   runtime: {
     getURL: (p) => p,
-    getManifest: () => ({ version: '2.4.0' }),
+    getManifest: () => ({ version: '3.0' }),
     sendMessage: async (message) => {
       if (message.type === 'editPresets') throw Error('No background listener for presets');
       return true;
@@ -438,6 +476,7 @@ async function popupTest() {
     listClosed: q('#tz-list').hidden, errorHiddenAfterPick: q('#tz-error').hidden
   });
 
+  await goTo('location');
   const locationForm = q('#location-form');
   locationForm.elements.enabled.checked = true;
   locationForm.requestSubmit();
@@ -451,7 +490,39 @@ async function popupTest() {
   const mapPointApplied = city.value === '' && locationForm.elements.latitude.value === '51.5072';
   locationForm.requestSubmit();
   await sleep(200);
-  out[0].locationSaved = { rejectsEmptyLocation, mapPointApplied, value: store.settings.geolocation };
+  const savedFixed = { ...store.settings.geolocation };
+  const modeSelect = q('#location-mode');
+  modeSelect.value = 'noise';
+  modeSelect.dispatchEvent(new Event('change', { bubbles: true }));
+  const noiseHiddenFixed = q('#location-fixed-fields').hidden && !q('#location-noise-fields').hidden;
+  const noisePreset = q('#location-noise-preset');
+  noisePreset.value = '2000';
+  noisePreset.dispatchEvent(new Event('change', { bubbles: true }));
+  locationForm.requestSubmit();
+  await sleep(200);
+  const savedNoise = { ...store.settings.geolocation };
+  const noisySample = PH.addLocationNoise(35.6762, 139.6503, 500, () => 0.5);
+  const noisyDist = Math.round(PH.distanceMeters(35.6762, 139.6503, noisySample.latitude, noisySample.longitude));
+  modeSelect.value = 'fixed';
+  modeSelect.dispatchEvent(new Event('change', { bubbles: true }));
+  locationForm.requestSubmit();
+  await sleep(200);
+  const { sanitizeStyle } = await import('/popup/location-map-online.mjs');
+  const sanitized = sanitizeStyle({
+    version: 8,
+    layers: [
+      { id: 'shield', type: 'symbol', filter: ['all', ['<=', ['get', 'ref_length'], 6], ['==', ['geometry-type'], 'LineString']] },
+      { id: 'legacy', type: 'symbol', filter: ['all', ['<=', 'ref_length', 6], ['==', '$type', 'LineString']] },
+      { id: 'match', type: 'symbol', filter: ['match', ['get', 'class'], ['motorway', 'trunk'], true, false] }
+    ]
+  });
+  out[0].locationSaved = {
+    rejectsEmptyLocation, mapPointApplied, value: savedFixed,
+    noiseHiddenFixed, savedNoise, noisyValid: noisyDist > 100 && noisyDist < 2000 && noisySample.accuracy === 500,
+    guardedFilter: sanitized.layers[0].filter,
+    legacyUntouched: JSON.stringify(sanitized.layers[1].filter) === JSON.stringify(['all', ['<=', 'ref_length', 6], ['==', '$type', 'LineString']]),
+    matchUntouched: JSON.stringify(sanitized.layers[2].filter) === JSON.stringify(['match', ['get', 'class'], ['motorway', 'trunk'], true, false])
+  };
 
   // --- fonts: tabs, add custom, uncheck, hide all
   await goTo('device');
@@ -629,8 +700,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 extra = 'cfg.perSiteSeed = true;' if 'persite=1' in query else ''
                 if 'disabled=1' in query:
                     extra += ' cfg.enabled = false;'
+                early_geo = ('' if 'disabled=1' in query else
+                             '<script>navigator.geolocation.getCurrentPosition((p)=>{window.__earlyGeoLat=p.coords.latitude;});</script>')
                 scripts = ('<script src="/src/defaults.js"></script>'
-                           '<script src="/src/inject.js"></script>'
+                           '<script src="/src/inject.js"></script>' + early_geo +
                            '<script>%s %s document.dispatchEvent(new CustomEvent("__ph_cfg__", '
                            '{ detail: JSON.stringify(cfg) }));</script>' % (CONFIG_JS, extra))
             return self._send(PAGE.replace('<!-- page scripts -->', scripts), 'text/html; charset=utf-8')
@@ -738,6 +811,13 @@ def main():
     assert enabled['glStable'] and enabled['glSum'] != native['glSum'], 'WebGL noise must be stable and effective'
     assert enabled['canvasSum'] != native['canvasSum'] and enabled['canvasStable']
     assert enabled['wInstance'] and enabled['workerUrlsRetained'] == 0, 'Worker URL leak'
+    assert enabled['geo'] == {
+        'lat': 35.6762, 'lng': 139.6503, 'acc': 25,
+        'isPos': True, 'isCoords': True, 'ownKeys': 0,
+        'jsonLat': 35.6762, 'watchIdPos': True, 'watchLat': 35.6762, 'clearedFired': 0,
+        'geoToString': 'function getCurrentPosition() { [native code] }',
+        'earlyGeoLat': 35.6762,
+    }, f"Geolocation spoofing failed: {enabled.get('geo')}"
     assert json.loads(enabled['wBlob'])['lang'] == json.loads(native['wBlob'])['lang']
     assert json.loads(enabled['wFile']) == {'rel': True, 'xhr': 200, 'lang': 'zh-CN', 'hc': 4}
     assert json.loads(enabled['wModule']) == json.loads(native['wModule'])
@@ -750,8 +830,18 @@ def main():
     assert reports[0]['locationSaved'] == {
         'rejectsEmptyLocation': True,
         'mapPointApplied': True,
-        'value': {'enabled': True, 'latitude': '51.5072', 'longitude': '-0.1276', 'accuracy': 1000},
-    }, 'Fixed location setup did not validate or save'
+        'value': {'enabled': True, 'mode': 'fixed', 'latitude': '51.5072', 'longitude': '-0.1276', 'accuracy': 25, 'noiseRadius': 500},
+        'noiseHiddenFixed': True,
+        'savedNoise': {'enabled': True, 'mode': 'noise', 'latitude': '51.5072', 'longitude': '-0.1276', 'accuracy': 25, 'noiseRadius': 2000},
+        'noisyValid': True,
+        'guardedFilter': [
+            'all',
+            ['all', ['==', ['typeof', ['get', 'ref_length']], 'number'], ['<=', ['get', 'ref_length'], 6]],
+            ['==', ['geometry-type'], 'LineString'],
+        ],
+        'legacyUntouched': True,
+        'matchUntouched': True,
+    }, f"Fixed location setup did not validate or save: {reports[0]['locationSaved']}"
     assert reports[0]['presetStored'], 'Preset could not be saved without a background message listener'
     assert reports[0]['presetTitles'] == {
         'beforeApplying': ['自定义', '自定义'],

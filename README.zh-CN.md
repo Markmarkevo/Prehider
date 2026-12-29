@@ -2,7 +2,7 @@
 
 [English](README.md) · **简体中文**
 
-![版本 2.5.0](https://img.shields.io/badge/Version-2.5.0-6554e8)
+![版本 3.0](https://img.shields.io/badge/Version-3.0-000080)
 ![支持 Chrome 和 Edge](https://img.shields.io/badge/Browser-Chrome%20%26%20Edge-2563eb)
 ![Manifest V3](https://img.shields.io/badge/Extension-Manifest%20V3-16836a)
 
@@ -16,7 +16,7 @@
 
 | 项目 | 说明 |
 | --- | --- |
-| 当前版本 | 2.5.0 |
+| 当前版本 | 3.0 |
 | 支持浏览器 | Chrome 111 及以上、基于 Chromium 的 Microsoft Edge |
 | 安装方式 | 下载 ZIP 并解压，在扩展管理页加载 |
 | 操作入口 | 工具栏面板显示当前预设和网站状态，点击「打开详情设置」可调整各项配置 |
@@ -25,7 +25,7 @@
 
 ## 安装
 
-1. 打开发布页，在 **Assets** 中下载 **Prehider-2.5.0.zip** 并解压。
+1. 打开发布页，在 **Assets** 中下载 **Prehider-3.0.zip** 并解压。
 2. 在 Chrome 打开 `chrome://extensions`，或在 Edge 打开 `edge://extensions`。
 3. 开启「开发者模式」，点击「加载已解压的扩展程序」，选择包含 `manifest.json` 的文件夹。
 4. 从浏览器工具栏打开 Prehider。将它固定在工具栏后，可以更快地切换预设和排除网站。
@@ -48,7 +48,7 @@
 
 ## 设置固定位置
 
-1. 打开详情设置中的「语言与时区 → 固定位置」。
+1. 打开详情设置中的「模拟位置」。
 2. 在离线地图上点击选点，也可选择城市或输入经纬度。需要定位到街道或路口时，切换到「在线街道地图」。
 3. 设置精度（米），然后点击「保存位置」。也可把这个位置一并保存到自定义预设。
 

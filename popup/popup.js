@@ -9,6 +9,7 @@
       nav_overview: 'Overview',
       nav_device: 'Device',
       nav_region: 'Language & time',
+      nav_location: 'Location',
       nav_sites: 'Sites',
       nav_privacy: 'Privacy',
       nav_appearance: 'Appearance',
@@ -40,10 +41,24 @@
       preset_deleted: 'Preset deleted.',
       preset_update_confirm: 'Overwrite “{name}” with the current settings?',
       preset_delete_confirm: 'Delete “{name}” from your saved presets?',
-      region_desc: 'Set the language, time zone and location reported to websites.',
-      location_title: 'Fixed location',
-      location_hint: 'Sites with location permission receive this position when the browser provides a location. This setting uses the browser’s location service and applies to the Geolocation API. IP-based location depends on your network.',
-      location_enable: 'Use fixed location',
+      region_desc: 'Set the language and time zone reported to websites.',
+      location_desc: 'Set a fixed location or add privacy noise to browser geolocation requests.',
+      location_title: 'Geolocation settings',
+      location_summary_fixed: '{lat}, {lng}',
+      location_summary_noise: 'Blur (~{radius} m)',
+      location_hint: 'Controls the browser Geolocation API for sites with location permission. Fixed mode returns your chosen coordinates directly without querying system location services; Blur mode adds Location Guard Laplace noise. IP-based location still depends on your network.',
+      location_enable: 'Spoof browser location',
+      location_mode: 'Mode',
+      location_mode_fixed: 'Fixed location',
+      location_mode_noise: 'Blur location (Laplace noise)',
+      location_noise_hint: 'Adds geo-indistinguishable Laplace noise to the browser’s real location and caches the perturbed coordinates per site for 15 minutes so repeated checks cannot average out your real position.',
+      location_noise_preset: 'Privacy level',
+      location_noise_low: 'Low (200 m)',
+      location_noise_medium: 'Medium (500 m)',
+      location_noise_high: 'High (2000 m)',
+      location_noise_radius: 'Noise radius (m)',
+      location_noise_invalid: 'Enter a noise radius between 10 and 50000 meters.',
+      location_noise_set: 'Location blur active (~{radius} m radius)',
       location_city: 'Pick a city',
       location_map_title: 'Choose a fixed location on the map',
       location_map_mode: 'Map type',
@@ -220,6 +235,7 @@
       nav_overview: '概览',
       nav_device: '设备',
       nav_region: '语言与时区',
+      nav_location: '模拟位置',
       nav_sites: '网站',
       nav_privacy: '隐私',
       nav_appearance: '外观',
@@ -251,10 +267,24 @@
       preset_deleted: '已删除预设。',
       preset_update_confirm: '用当前配置覆盖「{name}」？',
       preset_delete_confirm: '删除预设「{name}」？',
-      region_desc: '设置网站读取的浏览器语言、时区和位置。',
-      location_title: '固定位置',
-      location_hint: '浏览器定位成功后，已获定位权限的网站会收到此位置。此设置适用于网页定位 API，并使用浏览器的定位服务。按 IP 推断的位置由网络决定。',
-      location_enable: '使用固定位置',
+      region_desc: '设置网站读取的浏览器语言和时区。',
+      location_desc: '为网页定位请求设置固定坐标，或添加随机模糊噪声。',
+      location_title: '位置伪装设置',
+      location_summary_fixed: '{lat}, {lng}',
+      location_summary_noise: '随机模糊 (~{radius} 米)',
+      location_hint: '控制已获定位权限的网站读取到的网页定位 API。固定位置模式会直接返回设定坐标，不依赖系统定位服务；随机模糊模式基于 Location Guard 拉普拉斯噪声对真实位置加扰。按 IP 推断的位置仍由网络决定。',
+      location_enable: '启用位置伪装',
+      location_mode: '伪装模式',
+      location_mode_fixed: '固定位置',
+      location_mode_noise: '随机模糊（拉普拉斯噪声）',
+      location_noise_hint: '对浏览器真实位置加入符合地理不可区分性的拉普拉斯随机偏移，并在同一站点缓存 15 分钟，防止网站通过多次定位取平均反推真实坐标。',
+      location_noise_preset: '模糊档位',
+      location_noise_low: '低（200 米）',
+      location_noise_medium: '中（500 米）',
+      location_noise_high: '高（2000 米）',
+      location_noise_radius: '模糊半径（米）',
+      location_noise_invalid: '模糊半径须在 10 至 50000 米之间。',
+      location_noise_set: '当前配置已开启随机模糊（约 {radius} 米）',
       location_city: '选择城市',
       location_map_title: '在地图上选择固定位置',
       location_map_mode: '地图类型',
@@ -558,15 +588,25 @@
   }
 
   function updateSummary() {
+    const geo = settings.geolocation;
     const values = {
       preset: currentPreset()?.name ?? t('custom'),
       profile: (settings.ua.enabled && DEVICE_NAMES[settings.ua.device]) || t('native_value'),
       language: settings.language.enabled && settings.language.languages.length ? settings.language.languages.join(', ') : t('native_value'),
       timezone: settings.timezone.enabled ? settings.timezone.value : t('native_value'),
+      location: !geo.enabled
+        ? t('native_value')
+        : geo.mode === 'noise'
+          ? t('location_summary_noise', { radius: geo.noiseRadius })
+          : t('location_summary_fixed', { lat: geo.latitude, lng: geo.longitude }),
       sites: t('site_count', { count: PH.effectiveExcludedHosts(settings).length })
     };
     $$('[data-summary]').forEach((el) => { el.textContent = values[el.dataset.summary]; });
-    $('#location-state').textContent = t(settings.geolocation.enabled ? 'location_set' : 'location_default');
+    $('#location-state').textContent = !geo.enabled
+      ? t('location_default')
+      : geo.mode === 'noise'
+        ? t('location_noise_set', { radius: geo.noiseRadius })
+        : t('location_set');
     $$('[data-protection-state]').forEach((el) => {
       el.textContent = t(settings.enabled ? 'protection_on' : 'protection_off');
       el.classList.toggle('is-on', settings.enabled);
@@ -618,16 +658,29 @@
     applyI18n();
   }
 
+  function updateLocationModeVisibility(mode) {
+    const isNoise = mode === 'noise';
+    $('#location-fixed-fields').hidden = isNoise;
+    $('#location-noise-fields').hidden = !isNoise;
+    if (isNoise) locationMap?.useOffline();
+  }
+
   function syncLocationForm() {
-    const { enabled, latitude, longitude, accuracy } = settings.geolocation;
+    const { enabled, mode, latitude, longitude, accuracy, noiseRadius } = settings.geolocation;
     const { elements } = $('#location-form');
     elements.enabled.checked = enabled;
+    elements.mode.value = mode === 'noise' ? 'noise' : 'fixed';
     elements.latitude.value = latitude;
     elements.longitude.value = longitude;
     elements.accuracy.value = accuracy;
+    elements.noiseRadius.value = noiseRadius;
     const select = $('#location-city');
     const coordinates = latitude + ',' + longitude;
     select.value = Array.from(select.options).some((option) => option.value === coordinates) ? coordinates : '';
+    const noiseSelect = $('#location-noise-preset');
+    const radiusStr = String(noiseRadius);
+    noiseSelect.value = Array.from(noiseSelect.options).some((option) => option.value === radiusStr) ? radiusStr : '';
+    updateLocationModeVisibility(elements.mode.value);
     $('#location-error').hidden = true;
     syncLocationMarker(true);
   }
@@ -938,7 +991,7 @@
   function showSettingsPage(focusHeading = false) {
     const requested = location.hash.slice(1);
     const page = $$('.settings-page').find((section) => section.id === requested) || $('#overview');
-    if (page.id !== 'region') locationMap?.useOffline();
+    if (page.id !== 'location') locationMap?.useOffline();
     $$('.settings-page').forEach((section) => { section.hidden = section !== page; });
     $$('#settings-nav a').forEach((link) => {
       if (link.hash === '#' + page.id) {
@@ -1390,10 +1443,14 @@
 
     const locationForm = $('#location-form');
     const citySelect = $('#location-city');
+    const modeSelect = $('#location-mode');
+    const noisePreset = $('#location-noise-preset');
     function pickLocation(latitude, longitude, recenter) {
       locationForm.elements.latitude.value = latitude;
       locationForm.elements.longitude.value = longitude;
+      locationForm.elements.mode.value = 'fixed';
       locationForm.elements.enabled.checked = true;
+      updateLocationModeVisibility('fixed');
       $('#location-error').hidden = true;
       syncLocationMarker(recenter);
     }
@@ -1403,6 +1460,16 @@
         pickLocation(latitude, longitude, false);
       });
     }
+    modeSelect.addEventListener('change', () => {
+      updateLocationModeVisibility(modeSelect.value);
+      $('#location-error').hidden = true;
+    });
+    noisePreset.addEventListener('change', () => {
+      if (!noisePreset.value) return;
+      locationForm.elements.noiseRadius.value = noisePreset.value;
+      locationForm.elements.enabled.checked = true;
+      $('#location-error').hidden = true;
+    });
     citySelect.addEventListener('change', () => {
       if (citySelect.value) pickLocation(...citySelect.value.split(','), true);
     });
@@ -1410,23 +1477,48 @@
       if (event.target.name === 'latitude' || event.target.name === 'longitude') {
         citySelect.value = '';
         syncLocationMarker(true);
+      } else if (event.target.name === 'noiseRadius') {
+        const val = event.target.value.trim();
+        noisePreset.value = Array.from(noisePreset.options).some((option) => option.value === val) ? val : '';
       }
       $('#location-error').hidden = true;
     });
     locationForm.addEventListener('submit', (event) => {
       event.preventDefault();
-      const { enabled, latitude, longitude, accuracy } = locationForm.elements;
+      const { enabled, mode, latitude, longitude, accuracy, noiseRadius } = locationForm.elements;
+      const errEl = $('#location-error');
+      if (mode.value === 'noise') {
+        const radius = noiseRadius.valueAsNumber;
+        const validRadius = Number.isFinite(radius) && radius >= 10 && radius <= 50000;
+        if (enabled.checked && !validRadius) {
+          errEl.textContent = t('location_noise_invalid');
+          errEl.hidden = false;
+          return;
+        }
+        settings.geolocation = {
+          ...settings.geolocation,
+          enabled: enabled.checked,
+          mode: 'noise',
+          noiseRadius: validRadius ? radius : settings.geolocation.noiseRadius
+        };
+        syncLocationForm();
+        save(0);
+        return;
+      }
       const position = PH.fixedPosition({ latitude: latitude.value, longitude: longitude.value, accuracy: accuracy.valueAsNumber });
       if (enabled.checked && !position) {
-        $('#location-error').hidden = false;
+        errEl.textContent = t('location_invalid');
+        errEl.hidden = false;
         return;
       }
       settings.geolocation = position ? {
+        ...settings.geolocation,
         enabled: enabled.checked,
+        mode: 'fixed',
         latitude: String(position.latitude),
         longitude: String(position.longitude),
         accuracy: position.accuracy
-      } : { ...settings.geolocation, enabled: false };
+      } : { ...settings.geolocation, mode: 'fixed', enabled: false };
       syncLocationForm();
       save(0);
     });
